@@ -20,17 +20,26 @@ public class StaticDataConfig {
 
   public StaticDataConfig(StaticData repository){
     this.repository=repository;
-    Map<String,String> defaults=Map.of(
-      "shop.name","Raj Kumar Shoe Repairing",
-      "shop.address","Bistupur, Jamshedpur, Jharkhand",
-      "shop.established_year","1984",
-      "shop.phone","9263627052",
-      "shop.hours","Mon-Sun 10am-8pm",
-      "delivery.free_threshold","500",
-      "delivery.fee","50",
-      "rate-limit.api-per-minute","120",
-      "rate-limit.auth-per-minute","10",
-      "rate-limit.order-per-minute","10");
+    Map<String,String> defaults=Map.ofEntries(
+      Map.entry("shop.name","Raj Kumar Shoe Repairing"),
+      Map.entry("shop.address","Bistupur, Jamshedpur, Jharkhand"),
+      Map.entry("shop.established_year","1984"),
+      Map.entry("shop.phone","9263627052"),
+      Map.entry("shop.hours","Mon-Sun 10am-8pm"),
+      Map.entry("delivery.free_threshold","500"),
+      Map.entry("delivery.fee","50"),
+      Map.entry("rate-limit.api-per-minute","120"),
+      Map.entry("rate-limit.auth-per-minute","10"),
+      Map.entry("rate-limit.auth-login-per-minute","10"),
+      Map.entry("rate-limit.auth-register-per-minute","5"),
+      Map.entry("rate-limit.auth-otp-request-per-minute","3"),
+      Map.entry("rate-limit.auth-otp-verify-per-minute","10"),
+      Map.entry("rate-limit.auth-reset-per-minute","5"),
+      Map.entry("rate-limit.auth-refresh-per-minute","30"),
+      Map.entry("rate-limit.order-per-minute","10"),
+      Map.entry("rate-limit.payment-per-minute","10"),
+      Map.entry("rate-limit.upload-per-minute","10"),
+      Map.entry("rate-limit.feedback-per-minute","10"));
     defaults.forEach((key,value)->{
       StaticDataEntry entry=repository.findById(key).orElseGet(()->{
         StaticDataEntry initial=new StaticDataEntry(); initial.key=key; initial.value=value;
@@ -94,7 +103,9 @@ public class StaticDataConfig {
     final int limit;
     try{limit=Integer.parseInt(value);}
     catch(NumberFormatException ex){throw new IllegalArgumentException("Rate limits must be whole numbers.");}
-    int maximum=key.endsWith("api-per-minute")?5000:key.endsWith("auth-per-minute")?60:500;
+    int maximum=key.endsWith("api-per-minute")?5000:key.contains("auth-")?60:
+      key.endsWith("payment-per-minute")?60:key.endsWith("upload-per-minute")?30:
+      key.endsWith("feedback-per-minute")?60:500;
     if(limit<1||limit>maximum)throw new IllegalArgumentException("Rate-limit values must be between 1 and "+maximum+".");
   }
 

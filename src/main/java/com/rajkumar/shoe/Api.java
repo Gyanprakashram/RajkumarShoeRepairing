@@ -1,6 +1,7 @@
 package com.rajkumar.shoe;
 import com.rajkumar.shoe.Models.*;
 import com.rajkumar.shoe.auth.OtpProtectionService;
+import com.rajkumar.shoe.auth.LoginAttemptProtectionService;
 import com.rajkumar.shoe.common.NotificationMessages;
 import com.rajkumar.shoe.config.StaticDataConfig;
 import com.rajkumar.shoe.notification.OrderNotificationChannels;
@@ -29,6 +30,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
 import java.time.LocalDateTime;
+import java.time.Duration;
 import java.util.*;
 
 public class Api {
@@ -46,6 +48,7 @@ public class Api {
     return String.format(NotificationMessages.ORDER_CANCELLATION_CONTACT_MESSAGE,order.orderNo,
       order.userName,product,effectiveReason,contactLink);
   }
+
   static boolean validImage(MultipartFile image){
     try{
       byte[] b=image.getBytes(); String type=image.getContentType();
@@ -92,13 +95,18 @@ public class Api {
   @RestController @RequestMapping("/api/auth") public static class Auth {
     final Users users; final Sessions sessions; final PasswordEncoder enc; final Sec.Jwt jwt;
     final OrderNotificationChannels channels; final long idleTimeoutMs; final OtpVerifications otpVerifications; final OtpProtectionService otpProtection; final com.rajkumar.shoe.config.AppServiceContext appServiceContext;
+    final RateLimitService rateLimits; final LoginAttemptProtectionService loginProtection;
+    final String dummyPasswordHash;
     static final SecureRandom RANDOM=new SecureRandom();
     public Auth(Users u,Sessions sessions,PasswordEncoder e,Sec.Jwt j,OrderNotificationChannels channels,
         OtpVerifications otpVerifications, OtpProtectionService otpProtection,
+        RateLimitService rateLimits, LoginAttemptProtectionService loginProtection,
         com.rajkumar.shoe.config.AppServiceContext appServiceContext,
         @Value("${app.session-idle-timeout-ms}") long idleTimeoutMs){
       users=u; this.sessions=sessions; enc=e; jwt=j; this.channels=channels; this.idleTimeoutMs=idleTimeoutMs;
       this.otpVerifications=otpVerifications; this.otpProtection=otpProtection; this.appServiceContext=appServiceContext;
+      this.rateLimits=rateLimits; this.loginProtection=loginProtection;
+      dummyPasswordHash=e.encode(UUID.randomUUID().toString());
     }
     public record Reg(String name,String phone,String password,String email,String otp){}
     public record Log(String identifier,String phone,String email,String password){}
@@ -129,13 +137,22 @@ public class Api {
         if(otpUser.phone==null||otpUser.phone.isBlank()) throw bad("Phone number is missing for this account.");
         target=normalizePhone(otpUser.phone);
       }
+      enforceRateLimit("auth:otp-request",target,5,Duration.ofHours(1));
+      enforceRateLimit("auth:otp-request-cooldown",target,1,Duration.ofMinutes(1));
       otpProtection.ensureUnlocked(target, appServiceContext.getOtpLockMinutes());
       String otp=appServiceContext.generateOtp();
-      OtpVerification verification=otpVerifications.findByTargetValueAndPurpose(target,purpose).orElse(new OtpVerification());
+      Optional<OtpVerification> existing=otpVerifications.findByTargetValueAndPurposeForUpdate(target,purpose);
+      LocalDateTime requestedAt=LocalDateTime.now();
+      if(existing.isPresent()&&existing.get().createdAt!=null
+          &&existing.get().createdAt.plusMinutes(1).isAfter(requestedAt)){
+        long retryAfter=Math.max(1,Duration.between(requestedAt,existing.get().createdAt.plusMinutes(1)).toSeconds());
+        throw tooManyRequests("An OTP was sent recently. Try again in "+retryAfter+" seconds.");
+      }
+      OtpVerification verification=existing.orElseGet(OtpVerification::new);
       verification.targetValue=target;
       verification.purpose=purpose;
       verification.otpHash=hashOtp(otp);
-      verification.createdAt=LocalDateTime.now();
+      verification.createdAt=requestedAt;
       verification.expiresAt=verification.createdAt.plusMinutes(appServiceContext.getOtpTtlMinutes());
       verification.attempts=0;
       verification.maxAttempts=appServiceContext.getOtpMaxAttempts();
@@ -159,6 +176,7 @@ public class Api {
       if(!Set.of("REGISTER","FORGOT_PASSWORD").contains(purpose)) throw bad("OTP purpose must be REGISTER or FORGOT_PASSWORD.");
       String target=resolveOtpTarget(request.identifier(),request.phone(),request.email());
       if(target==null||target.isBlank()) throw bad("Enter a valid phone number or email address.");
+      enforceRateLimit("auth:otp-verify",target,10,Duration.ofMinutes(15));
       otpProtection.ensureUnlocked(target, appServiceContext.getOtpLockMinutes());
       OtpVerification verification=otpVerifications.findByTargetValueAndPurpose(target,purpose)
         .orElseThrow(()->bad("No OTP was requested for this account yet."));
@@ -179,6 +197,8 @@ public class Api {
           ||normalizeEmail(r.email())==null)
         throw bad("Enter your name, a valid 10-digit phone, a valid Gmail or email address, and a password (6–72 characters).");
       String normalizedEmail=normalizeEmail(r.email());
+      enforceRateLimit("auth:register-phone",r.phone(),5,Duration.ofHours(1));
+      enforceRateLimit("auth:register-email",normalizedEmail,5,Duration.ofHours(1));
       if(users.findByPhone(r.phone()).isPresent()||users.findByEmailIgnoreCase(normalizedEmail).isPresent())
         throw new ResponseStatusException(HttpStatus.CONFLICT,"An account with this phone number or email already exists. Please log in or reset your password.");
       if(appServiceContext.isOtpVerificationRequired()){
@@ -198,23 +218,40 @@ public class Api {
       if(identifier==null||identifier.isBlank()) throw bad("Enter a valid phone number or email address.");
       if(normalizePhone(identifier)==null&&normalizeEmail(identifier)==null)
         throw bad("Use your registered 10-digit phone number or a valid email address to log in.");
-      AppUser u=findAccountByIdentifier(identifier).orElseThrow(()->new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid phone/email or password"));
+      enforceRateLimit("auth:login-identifier",identifier,10,Duration.ofMinutes(15));
+      AppUser u=findAccountByIdentifier(identifier).orElse(null);
+      if(u==null){
+        enc.matches(r.password(),dummyPasswordHash);
+        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid phone/email or password");
+      }
+      String loginKey=loginProtectionKey(u);
+      loginProtection.ensureUnlocked(u.id,loginKey);
       if(appServiceContext.isOtpVerificationRequired()) otpProtection.ensureUnlocked(normalizePhone(u.phone),appServiceContext.getOtpLockMinutes());
-      if(!enc.matches(r.password(),u.passwordHash)) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid phone/email or password");
+      if(!enc.matches(r.password(),u.passwordHash)){
+        if(loginProtection.recordFailedAttempt(u.id,loginKey))
+          throw tooManyRequests("Too many unsuccessful sign-in attempts. Try again in a few minutes.");
+        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid phone/email or password");
+      }
+      loginProtection.clearFailedAttempts(u.id,loginKey);
       return out(u); }
     @PostMapping("/forgot-password") @Transactional public Map<String,Object> forgotPassword(@RequestBody ForgotPassword request){
       if(request==null||request.identifier()==null||request.identifier().isBlank()||request.password()==null||request.password().length()<6||request.password().length()>72)
         throw bad("Provide a valid phone/email, OTP, and a new password (6–72 characters).");
-      AppUser user=findAccountByIdentifier(request.identifier()).orElseThrow(()->bad("No account was found for this phone or email."));
+      String identifier=normalizeIdentifier(request.identifier(),null,null);
+      enforceRateLimit("auth:password-reset",identifier,3,Duration.ofHours(1));
+      AppUser user=findAccountByIdentifier(identifier).orElseThrow(()->bad("No account was found for this phone or email."));
       String target=normalizePhone(user.phone);
+      enforceRateLimit("auth:password-reset-account",target,3,Duration.ofHours(1));
       if(appServiceContext.isOtpVerificationRequired()){
         otpProtection.ensureUnlocked(target,appServiceContext.getOtpLockMinutes());
         String otpValue=request.otp()==null?"":request.otp().trim();
         if(otpValue.isBlank()) throw bad("OTP is required to reset your password.");
         verifyOtpValueForTarget(target, "FORGOT_PASSWORD", otpValue);
       }
+      loginProtection.clearFailedAttempts(user.id,loginProtectionKey(user));
       user.passwordHash=enc.encode(request.password());
       users.save(user);
+      sessions.deleteByUserId(user.id);
       Map<String,Object> response=new LinkedHashMap<>(out(user));
       response.put("message","Password updated successfully.");
       return response;
@@ -288,6 +325,7 @@ public class Api {
       if(!appServiceContext.isOtpVerificationRequired()) return;
       String normalizedTarget=resolveOtpTarget(target,null,null);
       if(normalizedTarget==null||normalizedTarget.isBlank()) throw bad("A valid phone number or email is required for OTP validation.");
+      enforceRateLimit("auth:otp-verify",normalizedTarget,10,Duration.ofMinutes(15));
       otpProtection.ensureUnlocked(normalizedTarget,appServiceContext.getOtpLockMinutes());
       OtpVerification verification=otpVerifications.findByTargetValueAndPurpose(normalizedTarget, purpose)
         .orElseThrow(()->bad("No OTP was requested for this account yet."));
@@ -317,6 +355,17 @@ public class Api {
     private static String hashToken(String raw){
       try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw.getBytes(java.nio.charset.StandardCharsets.UTF_8)));}
       catch(java.security.NoSuchAlgorithmException ex){throw new IllegalStateException("SHA-256 is unavailable",ex);}
+    }
+    private static String loginProtectionKey(AppUser user){
+      String identity=user.phone==null||user.phone.isBlank()?user.email:String.valueOf(user.phone);
+      return hashToken("login:"+identity.trim().toLowerCase(Locale.ROOT));
+    }
+    private void enforceRateLimit(String scope,String identifier,int limit,Duration window){
+      long retryAfter=rateLimits.tryAcquire(scope+"|"+hashToken(identifier.trim().toLowerCase(Locale.ROOT)),limit,window);
+      if(retryAfter>0)throw tooManyRequests("Too many attempts. Try again in "+retryAfter+" seconds.");
+    }
+    private static ResponseStatusException tooManyRequests(String message){
+      return new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,message);
     }
   }
 
@@ -495,14 +544,14 @@ public class Api {
 
   @RestController @RequestMapping("/api/orders") public static class Ords {
     final Bookings o; final Products p; final Users u; final Notify n; final OrderImages images; final RepairOrderImages repairImages;
-    final StaticDataConfig staticData; final ObjectMapper mapper;
+    final StaticDataConfig staticData; final ObjectMapper mapper; final RateLimitService rateLimits;
     final String whatsAppCountryCode;
     final String razorpayKeyId,razorpayKeySecret;
-    public Ords(Bookings o,Products p,Users u,Notify n,OrderImages images,RepairOrderImages repairImages,StaticDataConfig staticData,ObjectMapper mapper,
+    public Ords(Bookings o,Products p,Users u,Notify n,OrderImages images,RepairOrderImages repairImages,StaticDataConfig staticData,ObjectMapper mapper,RateLimitService rateLimits,
         @Value("${app.notifications.whatsapp-country-code:91}") String whatsAppCountryCode,
         @Value("${app.razorpay.key-id:}") String razorpayKeyId,
         @Value("${app.razorpay.key-secret:}") String razorpayKeySecret){
-      this.o=o; this.p=p; this.u=u; this.n=n; this.images=images; this.repairImages=repairImages; this.staticData=staticData; this.mapper=mapper;
+      this.o=o; this.p=p; this.u=u; this.n=n; this.images=images; this.repairImages=repairImages; this.staticData=staticData; this.mapper=mapper; this.rateLimits=rateLimits;
       this.whatsAppCountryCode=whatsAppCountryCode; this.razorpayKeyId=razorpayKeyId; this.razorpayKeySecret=razorpayKeySecret;
     }
     public record Item(Long productId,String variantId,int qty){}
@@ -516,6 +565,7 @@ public class Api {
     public Booking create(@AuthenticationPrincipal Long uid,@RequestPart("order") NewOrder r,
         @RequestPart(value="images",required=false) List<MultipartFile> uploads){
   if(r==null)throw bad("Provide the order details.");
+  enforceUserRateLimit("orders:create",uid,null,10,Duration.ofHours(1));
   if(uploads==null) uploads=List.of();
   int maxImages="REPAIR".equals(r.type())?3:(List.of("CUSTOM","BULK_REPAIR").contains(r.type())?5:0);
   if(!uploads.isEmpty()&&maxImages==0) throw bad("Reference images can only be uploaded for repair, custom, or bulk orders.");
@@ -645,6 +695,7 @@ public class Api {
     public record RazorpayVerification(String razorpayOrderId,String razorpayPaymentId,String razorpaySignature){}
     @PostMapping("/{id}/razorpay-order") @Transactional
     public Map<String,Object> createRazorpayOrder(@AuthenticationPrincipal Long uid,@PathVariable Long id){
+      enforceUserRateLimit("payments",uid,id,10,Duration.ofMinutes(1));
       Booking order=o.findById(id).filter(item->item.userId.equals(uid)).orElseThrow(Api::nf);
       requireRazorpayConfigured();
       ensurePendingOnlineOrder(order);
@@ -669,6 +720,7 @@ public class Api {
     @PostMapping("/{id}/razorpay-verify") @Transactional
     public Booking verifyRazorpayPayment(@AuthenticationPrincipal Long uid,@PathVariable Long id,
         @RequestBody RazorpayVerification payment){
+      enforceUserRateLimit("payments",uid,id,10,Duration.ofMinutes(1));
       Booking order=o.findById(id).filter(item->item.userId.equals(uid)).orElseThrow(Api::nf);
       requireRazorpayConfigured();
       if(payment==null||!Objects.equals(order.razorpayOrderId,payment.razorpayOrderId())
@@ -717,6 +769,7 @@ public class Api {
 
     @PostMapping("/{id}/payment-failed") @Transactional
     public Booking failRazorpayPayment(@AuthenticationPrincipal Long uid,@PathVariable Long id){
+      enforceUserRateLimit("payments",uid,id,10,Duration.ofMinutes(1));
       Booking order=o.findById(id).filter(item->item.userId.equals(uid)).orElseThrow(Api::nf);
       if(!"ONLINE".equals(order.paymentMode)||!"PENDING".equals(order.paymentStatus)||!"PLACED".equals(order.status))
         throw bad("This payment is no longer pending.");
@@ -775,6 +828,13 @@ public class Api {
         throw new ResponseStatusException(HttpStatus.GONE,"Payment session expired. Please place the order again.");
     }
 
+    private void enforceUserRateLimit(String group,Long userId,Long orderId,int limit,Duration window){
+      long retryAfter=rateLimits.tryAcquire(group+"|user:"+userId+"|order:"+orderId,limit,window);
+      if(retryAfter>0)
+        throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS,
+          "Too many requests for this account. Try again in "+retryAfter+" seconds.");
+    }
+
     void requireRazorpayConfigured(){
       if(razorpayKeyId.isBlank()||razorpayKeySecret.isBlank())
         throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,"Online payments are not configured. Choose pay on delivery or contact the shop.");
@@ -814,6 +874,7 @@ public class Api {
     }
 
     @PostMapping("/{id}/payment") @Transactional public Booking pay(@AuthenticationPrincipal Long uid,@PathVariable Long id,@RequestBody PaymentSubmission payment){
+      enforceUserRateLimit("payments",uid,id,10,Duration.ofMinutes(1));
       Booking x=o.findById(id).filter(y->y.userId.equals(uid)).orElseThrow(Api::nf);
       if(payment==null)throw bad("Enter the UPI transaction reference.");
       if(!"ONLINE".equals(x.paymentMode)) throw bad("This order is set to pay on delivery.");

@@ -114,10 +114,17 @@ public class Models {
     Optional<AppUser> findByPhone(String p);
     Optional<AppUser> findByEmail(String email);
     Optional<AppUser> findByEmailIgnoreCase(String email);
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select u from AppUser u where u.id = :userId")
+    Optional<AppUser> findByIdForUpdate(@Param("userId") Long userId);
   }
 
   public interface OtpVerifications extends JpaRepository<OtpVerification,Long> {
     Optional<OtpVerification> findByTargetValueAndPurpose(String targetValue, String purpose);
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @org.springframework.data.jpa.repository.Query("select o from OtpVerification o where o.targetValue = :target and o.purpose = :purpose")
+    Optional<OtpVerification> findByTargetValueAndPurposeForUpdate(@Param("target") String target,
+        @Param("purpose") String purpose);
     Optional<OtpVerification> findFirstByTargetValueAndLockedUntilAfter(String targetValue, LocalDateTime now);
   }
   public interface Products extends JpaRepository<Product,Long> {
@@ -142,6 +149,7 @@ public class Models {
   public interface Sessions extends JpaRepository<UserSession,String> {
     Optional<UserSession> findByRefreshTokenHash(String refreshTokenHash);
     long deleteByRefreshTokenHash(String refreshTokenHash);
+    long deleteByUserId(Long userId);
   }
   public interface Settings extends JpaRepository<Setting,String> {}
   public interface StaticData extends JpaRepository<StaticDataEntry,String> {}

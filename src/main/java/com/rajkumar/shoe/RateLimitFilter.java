@@ -10,65 +10,63 @@ import org.springframework.core.annotation.Order;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.time.Duration;
 
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE+20)
 public class RateLimitFilter extends OncePerRequestFilter {
-  private static final long WINDOW_MS=60_000;
   private final StaticDataConfig config;
-  private final ConcurrentHashMap<String,Window> windows=new ConcurrentHashMap<>();
-  private final AtomicLong lastCleanup=new AtomicLong();
+  private final RateLimitService rateLimits;
 
-  public RateLimitFilter(StaticDataConfig config){ this.config=config; }
+  public RateLimitFilter(StaticDataConfig config,RateLimitService rateLimits){
+    this.config=config;
+    this.rateLimits=rateLimits;
+  }
 
   @Override protected void doFilterInternal(HttpServletRequest request,HttpServletResponse response,FilterChain chain)
       throws ServletException,IOException {
     String path=request.getRequestURI();
     if(!path.startsWith("/api/")){chain.doFilter(request,response);return;}
-    String group=group(path,request.getMethod());
-    int limit=limit(group);
-    String key=group+"|"+clientAddress(request);
-    long now=System.currentTimeMillis();
-    Window window=windows.compute(key,(ignored,current)->current==null||now-current.startedAt>=WINDOW_MS
-      ?new Window(now):current);
-    boolean allowed;
-    synchronized(window){allowed=++window.requests<=limit;}
-    if(!allowed){
+    Policy policy=policy(path,request.getMethod());
+    long retryAfter=rateLimits.tryAcquire("ip|"+clientAddress(request)+"|"+policy.group(),
+      policy.limit(),Duration.ofMinutes(1));
+    if(retryAfter>0){
       response.setStatus(429);
-      response.setHeader("Retry-After","60");
+      response.setHeader("Retry-After",Long.toString(retryAfter));
       response.setContentType("application/json");
       response.setCharacterEncoding("UTF-8");
-      response.getWriter().write("{\"status\":429,\"error\":\"Too Many Requests\",\"message\":\"Too many requests. Please wait a minute and try again.\"}");
+      response.getWriter().write("{\"status\":429,\"error\":\"Too Many Requests\",\"message\":\"Too many requests. Please wait and try again.\"}");
       return;
     }
-    long previousCleanup=lastCleanup.get();
-    if(windows.size()>10_000&&now-previousCleanup>=WINDOW_MS&&lastCleanup.compareAndSet(previousCleanup,now))
-      windows.entrySet().removeIf(entry->now-entry.getValue().startedAt>=WINDOW_MS);
     chain.doFilter(request,response);
   }
 
-  private String group(String path,String method){
-    if(path.startsWith("/api/auth/"))return "auth";
-    if(path.equals("/api/orders")&&"POST".equals(method))return "orders";
-    if(path.matches("/api/orders/[^/]+/(payment|quote-response)")&&"POST".equals(method))return "orders";
-    return "api";
+  private Policy policy(String path,String method){
+    if("POST".equals(method)){
+      if(path.equals("/api/auth/login"))return configured("auth-login",10);
+      if(path.equals("/api/auth/register"))return configured("auth-register",5);
+      if(path.equals("/api/auth/request-otp"))return configured("auth-otp-request",3);
+      if(path.equals("/api/auth/verify-otp"))return configured("auth-otp-verify",10);
+      if(path.equals("/api/auth/forgot-password"))return configured("auth-reset",5);
+      if(path.equals("/api/auth/refresh"))return configured("auth-refresh",30);
+      if(path.equals("/api/orders"))return configured("order",10);
+      if(path.matches("/api/orders/[^/]+/(razorpay-order|razorpay-verify|payment-failed|payment)"))
+        return configured("payment",10);
+      if(path.matches("/api/orders/[^/]+/(quote-response|cancel)"))return configured("order",10);
+      if(path.matches("/api/admin/products(?:/[^/]+)?"))return configured("upload",10);
+      if(path.matches("/api/feedback/[^/]+"))return configured("feedback",10);
+    }
+    if("GET".equals(method)&&path.matches("/api/admin/orders/[^/]+/images"))
+      return configured("upload",10);
+    if(path.startsWith("/api/auth/"))return configured("auth",10);
+    return configured("api",120);
   }
 
-  private int limit(String group){
-    return switch(group){
-      case "auth"->config.rateLimit("rate-limit.auth-per-minute",10);
-      case "orders"->config.rateLimit("rate-limit.order-per-minute",10);
-      default->config.rateLimit("rate-limit.api-per-minute",120);
-    };
+  private Policy configured(String group,int fallback){
+    return new Policy(group,config.rateLimit("rate-limit."+group+"-per-minute",fallback));
   }
 
   private static String clientAddress(HttpServletRequest request){return request.getRemoteAddr();}
 
-  private static final class Window{
-    private final long startedAt;
-    private int requests;
-    private Window(long startedAt){this.startedAt=startedAt;}
-  }
+  private record Policy(String group,int limit){}
 }
